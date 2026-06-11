@@ -20,6 +20,31 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 const matrix = new CrosspointMatrix();
 const nmos = new NmosClient();
 
+function broadcast(msg) {
+  const data = JSON.stringify(msg);
+  for (const client of wss.clients) {
+    if (client.readyState === 1) {
+      try { client.send(data); } catch (_) {}
+    }
+  }
+}
+
+const routeChangedHandler = (ev) => {
+  broadcast({ type: 'route:changed', data: ev });
+};
+const globalRouteSubscription = matrix.subscribe('route:changed', routeChangedHandler);
+
+process.on('warning', (warning) => {
+  if (warning.name === 'MaxListenersExceededWarning') {
+    console.error('[LEAK] MaxListenersExceededWarning detected:', warning.message);
+    try {
+      console.error('[LEAK] Diagnostic dump:', JSON.stringify(matrix.diagnosticInfo(), null, 2));
+    } catch (_) {}
+  } else {
+    console.warn('[WARN]', warning.name, warning.message);
+  }
+});
+
 async function initializeMatrix() {
   let sources, destinations;
   if (USE_NMOS) {
@@ -45,21 +70,20 @@ async function initializeMatrix() {
 
 await initializeMatrix();
 
-function broadcast(msg) {
-  const data = JSON.stringify(msg);
-  for (const client of wss.clients) {
-    if (client.readyState === 1) {
-      client.send(data);
-    }
-  }
-}
-
-matrix.on('route:changed', ev => {
-  broadcast({ type: 'route:changed', data: ev });
-});
-
 app.get('/api/health', (req, res) => {
   res.json({ ok: true, uptime: process.uptime() });
+});
+
+app.get('/api/diagnostic', (req, res) => {
+  const info = matrix.diagnosticInfo();
+  info.process = {
+    pid: process.pid,
+    uptime: process.uptime(),
+    heapUsed: Math.round(process.memoryUsage().heapUsed / 1024 / 1024) + 'MB',
+    heapTotal: Math.round(process.memoryUsage().heapTotal / 1024 / 1024) + 'MB',
+    wsClients: wss.clients.size
+  };
+  res.json(info);
 });
 
 app.get('/api/sources', (req, res) => {
@@ -85,12 +109,12 @@ app.get('/api/sources/:id', (req, res) => {
 });
 
 app.post('/api/switch', async (req, res) => {
-  const { sourceId, destinationId } = req.body || {};
+  const { sourceId, destinationId, waitForConfirm } = req.body || {};
   if (!sourceId || !destinationId) {
     return res.status(400).json({ error: 'sourceId and destinationId required' });
   }
   try {
-    const result = await matrix.switch(sourceId, destinationId);
+    const result = await matrix.switch(sourceId, destinationId, { waitForConfirm: !!waitForConfirm });
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -139,31 +163,76 @@ app.post('/api/reload', async (req, res) => {
 });
 
 wss.on('connection', (ws) => {
-  ws.send(JSON.stringify({ type: 'hello', data: matrix.toMatrixSnapshot() }));
-  ws.on('message', async (raw) => {
+  const wsSubscriptions = [];
+  let closed = false;
+
+  const send = (obj) => {
+    if (closed || ws.readyState !== 1) return;
+    try { ws.send(JSON.stringify(obj)); } catch (_) {}
+  };
+
+  send({ type: 'hello', data: matrix.toMatrixSnapshot() });
+
+  const messageHandler = async (raw) => {
+    if (closed) return;
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch (_) { return; }
     if (msg.type === 'switch') {
-      const { sourceId, destinationId } = msg.data || {};
+      const { sourceId, destinationId, waitForConfirm } = msg.data || {};
       try {
-        const result = await matrix.switch(sourceId, destinationId);
-        ws.send(JSON.stringify({ type: 'switch:ok', data: result }));
+        const result = await matrix.switch(sourceId, destinationId, { waitForConfirm: !!waitForConfirm });
+        send({ type: 'switch:ok', data: result });
       } catch (err) {
-        ws.send(JSON.stringify({ type: 'switch:error', data: { error: err.message } }));
+        send({ type: 'switch:error', data: { error: err.message } });
       }
     } else if (msg.type === 'release') {
       const { destinationId } = msg.data || {};
       try {
         const result = await matrix.release(destinationId);
-        ws.send(JSON.stringify({ type: 'release:ok', data: result }));
+        send({ type: 'release:ok', data: result });
       } catch (err) {
-        ws.send(JSON.stringify({ type: 'release:error', data: { error: err.message } }));
+        send({ type: 'release:error', data: { error: err.message } });
       }
     } else if (msg.type === 'ping') {
-      ws.send(JSON.stringify({ type: 'pong' }));
+      send({ type: 'pong' });
+    } else if (msg.type === 'subscribe' && msg.data?.event) {
+      const sub = matrix.subscribe(msg.data.event, (payload) => {
+        send({ type: 'event', event: msg.data.event, data: payload });
+      });
+      wsSubscriptions.push(sub);
     }
-  });
+  };
+
+  const closeHandler = () => {
+    if (closed) return;
+    closed = true;
+    try { ws.off('message', messageHandler); } catch (_) {}
+    try { ws.off('close', closeHandler); } catch (_) {}
+    for (const sub of wsSubscriptions) {
+      try { sub.dispose(); } catch (_) {}
+    }
+    wsSubscriptions.length = 0;
+  };
+
+  ws.on('message', messageHandler);
+  ws.on('close', closeHandler);
+  ws.on('error', closeHandler);
 });
+
+const shutdown = async (signal) => {
+  console.log(`[Shutdown] received ${signal}, cleaning up...`);
+  try { wss.close(); } catch (_) {}
+  try { globalRouteSubscription.dispose(); } catch (_) {}
+  try { matrix.destroy(); } catch (_) {}
+  server.close(() => {
+    console.log('[Shutdown] server closed');
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref?.();
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 server.listen(PORT, () => {
   console.log(`[Server] SMPTE 2110 Router API listening on http://localhost:${PORT}`);

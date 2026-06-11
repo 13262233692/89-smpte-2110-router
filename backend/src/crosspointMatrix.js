@@ -1,13 +1,36 @@
-import { IgmpGateway } from './igmpGateway.js';
-import { EventEmitter } from 'events';
+import { IgmpGateway, onceWithTimeout, DisposableListenerRegistry, TimeoutError } from './igmpGateway.js';
+import EventEmitter from 'events';
+
+const MAX_LISTENERS = 200;
+const SWITCH_TIMEOUT = 5000;
 
 class CrosspointMatrix extends EventEmitter {
   constructor(options = {}) {
     super();
+    this.setMaxListeners(MAX_LISTENERS);
+
     this.igmp = new IgmpGateway(options);
     this.sources = new Map();
     this.destinations = new Map();
     this.routes = new Map();
+
+    this._subscribers = new Map();
+    this._subscriberSeq = 0;
+    this._pendingSwitches = new Map();
+
+    this._internalRegistry = new DisposableListenerRegistry(this);
+    this._bindInternalListeners();
+
+    this._igmpRegistry = new DisposableListenerRegistry(this.igmp.bus);
+    this._igmpRegistry.add('subscription:joined', (ev) => {
+      this.emit('subscription:joined', ev);
+    });
+    this._igmpRegistry.add('subscription:left', (ev) => {
+      this.emit('subscription:left', ev);
+    });
+  }
+
+  _bindInternalListeners() {
   }
 
   setSources(sources) {
@@ -20,13 +43,8 @@ class CrosspointMatrix extends EventEmitter {
     for (const d of destinations) this.destinations.set(d.id, d);
   }
 
-  getSources() {
-    return Array.from(this.sources.values());
-  }
-
-  getDestinations() {
-    return Array.from(this.destinations.values());
-  }
+  getSources() { return Array.from(this.sources.values()); }
+  getDestinations() { return Array.from(this.destinations.values()); }
 
   getAllRoutes() {
     const list = [];
@@ -55,7 +73,47 @@ class CrosspointMatrix extends EventEmitter {
     return !!(r && r.sourceId === sourceId && r.status === 'locked');
   }
 
-  async switch(sourceId, destinationId) {
+  subscribe(event, handler) {
+    const id = ++this._subscriberSeq;
+    const registry = new DisposableListenerRegistry(this);
+    registry.add(event, handler);
+    this._subscribers.set(id, registry);
+    return {
+      id,
+      off: () => {
+        registry.remove(event, handler);
+      },
+      dispose: () => {
+        registry.dispose();
+        this._subscribers.delete(id);
+      }
+    };
+  }
+
+  on(event, handler) {
+    return super.on(event, handler);
+  }
+
+  off(event, handler) {
+    return super.off(event, handler);
+  }
+
+  async _doLeaveIfNeeded(destinationId) {
+    const existing = this.routes.get(destinationId);
+    if (!existing) return null;
+    this.emit('switch:leaving', {
+      destinationId,
+      oldSourceId: existing.sourceId,
+      oldMulticast: existing.multicast,
+      oldPort: existing.port
+    });
+    try {
+      await this.igmp.leave(existing.multicast, existing.port);
+    } catch (_) {}
+    return existing;
+  }
+
+  async switch(sourceId, destinationId, { waitForConfirm = false, confirmTimeout = SWITCH_TIMEOUT } = {}) {
     const source = this.sources.get(sourceId);
     const destination = this.destinations.get(destinationId);
     if (!source) throw new Error(`Source not found: ${sourceId}`);
@@ -65,51 +123,74 @@ class CrosspointMatrix extends EventEmitter {
     const primary = streams.find(s => s.standard === 'ST 2110-20') || streams[0];
     if (!primary) throw new Error(`No 2110 streams for source ${sourceId}`);
 
-    const existing = this.routes.get(destinationId);
-    if (existing) {
-      this.emit('switch:leaving', { destinationId, oldSourceId: existing.sourceId });
-      try {
-        await this.igmp.leave(existing.multicast, existing.port);
-      } catch (_) {}
+    const pendingKey = `${destinationId}`;
+    if (this._pendingSwitches.has(pendingKey)) {
+      const prev = this._pendingSwitches.get(pendingKey);
+      try { prev.abort?.(); } catch (_) {}
     }
 
-    let joinResult;
+    let aborted = false;
+    const abort = () => { aborted = true; };
+    this._pendingSwitches.set(pendingKey, { abort, sourceId });
+
     try {
-      joinResult = await this.igmp.join(primary.multicast, primary.port, primary.sourceIp);
-    } catch (err) {
-      throw new Error(`IGMP Join failed for ${primary.multicast}:${primary.port}: ${err.message}`);
+      await this._doLeaveIfNeeded(destinationId);
+      if (aborted) throw new Error(`Switch for ${destinationId} was superseded`);
+
+      let joinResult;
+      if (waitForConfirm) {
+        const confirmEvent = `subscription:joined:${primary.multicast}:${primary.port}`;
+        joinResult = await this.igmp.joinWithConfirm(
+          primary.multicast, primary.port, primary.sourceIp,
+          confirmEvent, confirmTimeout
+        );
+      } else {
+        joinResult = await this.igmp.join(primary.multicast, primary.port, primary.sourceIp);
+      }
+      if (aborted) {
+        await this.igmp.leave(primary.multicast, primary.port).catch(() => {});
+        throw new Error(`Switch for ${destinationId} was superseded`);
+      }
+
+      const route = {
+        sourceId,
+        destinationId,
+        multicast: primary.multicast,
+        sourceIp: primary.sourceIp,
+        port: primary.port,
+        payloadType: primary.payloadType,
+        standard: primary.standard,
+        status: 'locked',
+        lockedAt: Date.now()
+      };
+      this.routes.set(destinationId, route);
+
+      this.emit('route:changed', {
+        action: 'lock',
+        sourceId,
+        destinationId,
+        route
+      });
+
+      return {
+        ok: true,
+        sourceId,
+        destinationId,
+        multicast: primary.multicast,
+        sourceIp: primary.sourceIp,
+        port: primary.port,
+        standard: primary.standard,
+        joinResult
+      };
+    } finally {
+      if (this._pendingSwitches.get(pendingKey)?.sourceId === sourceId) {
+        this._pendingSwitches.delete(pendingKey);
+      }
     }
+  }
 
-    const route = {
-      sourceId,
-      destinationId,
-      multicast: primary.multicast,
-      sourceIp: primary.sourceIp,
-      port: primary.port,
-      payloadType: primary.payloadType,
-      standard: primary.standard,
-      status: 'locked',
-      lockedAt: Date.now()
-    };
-    this.routes.set(destinationId, route);
-
-    this.emit('route:changed', {
-      action: 'lock',
-      sourceId,
-      destinationId,
-      route
-    });
-
-    return {
-      ok: true,
-      sourceId,
-      destinationId,
-      multicast: primary.multicast,
-      sourceIp: primary.sourceIp,
-      port: primary.port,
-      standard: primary.standard,
-      joinResult
-    };
+  async switchAwaitConfirm(sourceId, destinationId, timeout = SWITCH_TIMEOUT) {
+    return this.switch(sourceId, destinationId, { waitForConfirm: true, confirmTimeout: timeout });
   }
 
   async release(destinationId) {
@@ -146,7 +227,35 @@ class CrosspointMatrix extends EventEmitter {
       cells
     };
   }
+
+  diagnosticInfo() {
+    const subscriberCounts = {};
+    for (const [id, reg] of this._subscribers.entries()) {
+      subscriberCounts[id] = reg.size;
+    }
+    return {
+      routes: this.routes.size,
+      sources: this.sources.size,
+      destinations: this.destinations.size,
+      pendingSwitches: this._pendingSwitches.size,
+      matrixListeners: this.listenerCount(),
+      subscriberCount: this._subscribers.size,
+      subscriberListenerCounts: subscriberCounts,
+      igmp: this.igmp.diagnosticInfo()
+    };
+  }
+
+  destroy() {
+    for (const [, reg] of this._subscribers) {
+      try { reg.dispose(); } catch (_) {}
+    }
+    this._subscribers.clear();
+    this._internalRegistry.dispose();
+    this._igmpRegistry.dispose();
+    try { this.igmp.destroy(); } catch (_) {}
+    this.removeAllListeners();
+  }
 }
 
 export default CrosspointMatrix;
-export { CrosspointMatrix };
+export { CrosspointMatrix, onceWithTimeout, TimeoutError };
