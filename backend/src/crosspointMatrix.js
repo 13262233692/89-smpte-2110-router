@@ -1,7 +1,8 @@
 import { IgmpGateway, onceWithTimeout, DisposableListenerRegistry, TimeoutError } from './igmpGateway.js';
+import { PtpTracker } from './ptpTracker.js';
 import EventEmitter from 'events';
 
-const MAX_LISTENERS = 200;
+const MAX_LISTENERS = 500;
 const SWITCH_TIMEOUT = 5000;
 
 class CrosspointMatrix extends EventEmitter {
@@ -10,6 +11,7 @@ class CrosspointMatrix extends EventEmitter {
     this.setMaxListeners(MAX_LISTENERS);
 
     this.igmp = new IgmpGateway(options);
+    this.ptp = options.ptp || new PtpTracker(options);
     this.sources = new Map();
     this.destinations = new Map();
     this.routes = new Map();
@@ -27,6 +29,21 @@ class CrosspointMatrix extends EventEmitter {
     });
     this._igmpRegistry.add('subscription:left', (ev) => {
       this.emit('subscription:left', ev);
+    });
+
+    this._ptpRegistry = new DisposableListenerRegistry(this.ptp);
+    this._ptpRegistry.add('histogram', (payload) => {
+      this.emit('ptp:histogram', payload);
+    });
+    this._ptpRegistry.add('offset', (payload) => {
+      this.emit('ptp:offset', payload);
+    });
+    this._ptpRegistry.add('histogram:reset', (payload) => {
+      this.emit('ptp:reset', payload);
+    });
+
+    this.ptp.start().catch(err => {
+      console.warn('[PTP] start failed:', err.message);
     });
   }
 
@@ -241,7 +258,8 @@ class CrosspointMatrix extends EventEmitter {
       matrixListeners: this.listenerCount(),
       subscriberCount: this._subscribers.size,
       subscriberListenerCounts: subscriberCounts,
-      igmp: this.igmp.diagnosticInfo()
+      igmp: this.igmp.diagnosticInfo(),
+      ptp: this.ptp.diagnosticInfo()
     };
   }
 
@@ -252,7 +270,9 @@ class CrosspointMatrix extends EventEmitter {
     this._subscribers.clear();
     this._internalRegistry.dispose();
     this._igmpRegistry.dispose();
+    this._ptpRegistry.dispose();
     try { this.igmp.destroy(); } catch (_) {}
+    try { this.ptp.stop(); } catch (_) {}
     this.removeAllListeners();
   }
 }

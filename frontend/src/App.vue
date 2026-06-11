@@ -1,13 +1,19 @@
 <script setup>
 import { onMounted, onBeforeUnmount } from 'vue';
 import CrosspointMatrix from './components/CrosspointMatrix.vue';
+import PtpHistogram from './components/PtpHistogram.vue';
 import { useMatrixStore } from './store/matrix.js';
 
 const store = useMatrixStore();
 
 onMounted(async () => {
-  await store.fetchMatrix();
+  await Promise.all([store.fetchMatrix(), store.fetchPtp()]);
   store.connectWebSocket();
+  try {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
+  } catch (_) {}
 });
 
 onBeforeUnmount(() => {
@@ -32,7 +38,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="title-block">
           <h1 class="app-title">SMPTE ST 2110 · IP Studio Matrix</h1>
-          <p class="app-sub">NMOS IS-04/05 · IGMP v3 · 10Gbps 无压缩视音频调度</p>
+          <p class="app-sub">NMOS IS-04/05 · IGMP v3 · IEEE 1588 PTP · 10Gbps 无压缩视音频调度</p>
         </div>
       </div>
       <div class="header-right">
@@ -40,7 +46,12 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <main class="app-main">
-      <CrosspointMatrix />
+      <div class="matrix-pane">
+        <CrosspointMatrix />
+      </div>
+      <div class="ptp-pane">
+        <PtpHistogram />
+      </div>
     </main>
   </div>
 </template>
@@ -50,10 +61,11 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
+  background: var(--bg);
 }
 
 .app-header {
-  padding: 14px 24px;
+  padding: 12px 22px;
   border-bottom: 1px solid var(--border);
   background: linear-gradient(180deg, rgba(41, 121, 255, 0.05), transparent), var(--panel);
   display: flex;
@@ -69,8 +81,8 @@ onBeforeUnmount(() => {
 }
 
 .logo {
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -86,17 +98,19 @@ onBeforeUnmount(() => {
 }
 
 .app-title {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 700;
   color: var(--text);
   letter-spacing: 0.5px;
+  margin: 0;
 }
 
 .app-sub {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-dim);
-  letter-spacing: 1px;
+  letter-spacing: 0.8px;
   font-family: "SF Mono", Menlo, Consolas, monospace;
+  margin: 0;
 }
 
 .header-right {
@@ -108,20 +122,46 @@ onBeforeUnmount(() => {
 .sys-tag {
   display: inline-flex;
   align-items: center;
-  padding: 6px 14px;
+  padding: 5px 12px;
   background: rgba(255, 45, 85, 0.1);
   color: var(--accent);
   border: 1px solid rgba(255, 45, 85, 0.3);
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 1px;
 }
 
 .app-main {
   flex: 1;
-  overflow: hidden;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr);
+  grid-template-rows: 1fr;
+  gap: 14px;
+  padding: 14px;
+}
+
+.matrix-pane {
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
   display: flex;
   flex-direction: column;
+}
+
+.ptp-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+@media (max-width: 1400px) {
+  .app-main {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto;
+  }
 }
 </style>

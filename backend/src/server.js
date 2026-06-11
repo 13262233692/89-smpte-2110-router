@@ -34,6 +34,19 @@ const routeChangedHandler = (ev) => {
 };
 const globalRouteSubscription = matrix.subscribe('route:changed', routeChangedHandler);
 
+const ptpHistogramHandler = (payload) => {
+  broadcast({ type: 'ptp:histogram', data: payload });
+};
+const ptpOffsetHandler = (payload) => {
+  broadcast({ type: 'ptp:offset', data: payload });
+};
+const ptpResetHandler = (payload) => {
+  broadcast({ type: 'ptp:reset', data: payload });
+};
+const globalPtpHistogramSubscription = matrix.subscribe('ptp:histogram', ptpHistogramHandler);
+const globalPtpOffsetSubscription = matrix.subscribe('ptp:offset', ptpOffsetHandler);
+const globalPtpResetSubscription = matrix.subscribe('ptp:reset', ptpResetHandler);
+
 process.on('warning', (warning) => {
   if (warning.name === 'MaxListenersExceededWarning') {
     console.error('[LEAK] MaxListenersExceededWarning detected:', warning.message);
@@ -162,6 +175,20 @@ app.post('/api/reload', async (req, res) => {
   }
 });
 
+app.get('/api/ptp/histogram', (req, res) => {
+  const snap = matrix.ptp.diagnosticInfo();
+  res.json(snap);
+});
+
+app.post('/api/ptp/reset', (req, res) => {
+  try {
+    matrix.ptp.resetHistogram();
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 wss.on('connection', (ws) => {
   const wsSubscriptions = [];
   let closed = false;
@@ -171,7 +198,10 @@ wss.on('connection', (ws) => {
     try { ws.send(JSON.stringify(obj)); } catch (_) {}
   };
 
-  send({ type: 'hello', data: matrix.toMatrixSnapshot() });
+  send({ type: 'hello', data: {
+    matrix: matrix.toMatrixSnapshot(),
+    ptp: matrix.ptp.diagnosticInfo()
+  }});
 
   const messageHandler = async (raw) => {
     if (closed) return;
@@ -223,6 +253,9 @@ const shutdown = async (signal) => {
   console.log(`[Shutdown] received ${signal}, cleaning up...`);
   try { wss.close(); } catch (_) {}
   try { globalRouteSubscription.dispose(); } catch (_) {}
+  try { globalPtpHistogramSubscription.dispose(); } catch (_) {}
+  try { globalPtpOffsetSubscription.dispose(); } catch (_) {}
+  try { globalPtpResetSubscription.dispose(); } catch (_) {}
   try { matrix.destroy(); } catch (_) {}
   server.close(() => {
     console.log('[Shutdown] server closed');
