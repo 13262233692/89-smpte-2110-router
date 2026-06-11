@@ -1,0 +1,18 @@
+{
+  "name": "smpte-2110-router-backend",
+  "version": "1.0.0",
+  "description": "SMPTE ST 2110 IP Studio Router Backend - SDP Parser, NMOS Client, IGMP Gateway",
+  "main": "src/server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "cors": "^2.8.5",
+    "ws": "^8.17.0",
+    "axios": "^1.7.2"
+  }
+}
